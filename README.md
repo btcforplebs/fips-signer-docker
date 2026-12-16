@@ -44,6 +44,8 @@ Keep the GUI off the network: it is a local admin page. It checks `Host` and `Or
 
 **Not done: binding an app to its mesh node.** The door sees only the engine's loopback splice, not which FIPS node a connection came from. Until that exists, **any node holding a stolen app key can drive that app's session**, as with any NIP-46 signer on a relay. The real fix is in the engine: `nvfips`'s export should hand the door the peer's node npub (a first line on the loopback splice, or a per-connection header). The door can then bind each app key to the node that first paired it and refuse it from any other.
 
+**Connection flooding.** The door has 64 places, 16 of them for connections that have not yet shown a paired app. When those are full, a random unproven connection is closed to make room. An attacker dialing fast enough (Tron measured about 16,700 dials/s on loopback, against an app with a ~1 ms round trip) can still keep a reconnecting app from getting a place on most tries; over the mesh the break point is roughly 16 ÷ the app's two round trips. A per-node cap would end this, and it needs the same engine change as above.
+
 **Address order.** Nostr Vault dials the link's first `fips_addr` and doesn't move on while that attempt is still pending. Put the address most apps can reach first.
 
 ## The proof rig

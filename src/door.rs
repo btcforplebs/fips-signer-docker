@@ -202,7 +202,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
 }
 
 /// Counts a socket at accept. Unproven sockets have their own smaller
-/// share; when it (or the whole door) is full, the oldest unproven socket
+/// share; when it (or the whole door) is full, a random unproven socket
 /// is closed to make room rather than the newcomer refused, so a re-dialing
 /// attacker can't keep a reconnecting app out (Tron, PR #1 D1): the app
 /// proves itself within milliseconds, the attacker's sockets never do.
@@ -210,7 +210,15 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
 fn admit(door: &Door) -> Option<(u64, Arc<Notify>)> {
     let mut i = door.inner();
     if i.untrusted.len() >= MAX_UNTRUSTED || i.open >= MAX_CONNECTIONS {
-        let (_, kill) = i.untrusted.pop_front()?;
+        // A random one, not the oldest (Tron R1): oldest-first lets a fast
+        // enough dial flood always close the app's new socket before it
+        // proves itself; random leaves the app a share of its tries.
+        if i.untrusted.is_empty() {
+            return None;
+        }
+        let r = u64::from_le_bytes(crate::vault::random_bytes::<8>());
+        let at = (r % i.untrusted.len() as u64) as usize;
+        let (_, kill) = i.untrusted.remove(at)?;
         kill.notify_one();
     }
     i.open += 1;
