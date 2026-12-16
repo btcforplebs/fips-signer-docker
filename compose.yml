@@ -1,0 +1,22 @@
+# fips-signer: a FIPS-only NIP-46 signer with a web GUI.
+#   docker compose up -d --build
+# Then open http://127.0.0.1:8046 on this machine and set the admin password.
+services:
+  signer:
+    build: .
+    image: fips-signer
+    restart: unless-stopped
+    environment:
+      # Where apps dial this signer's FIPS node, as they see it (this host's
+      # LAN address and the published UDP port). It goes into every link.
+      SIGNER_ADVERTISE: "192.168.1.10:4846"
+    ports:
+      - "127.0.0.1:8046:8046"   # GUI: this machine only
+      - "4846:4846/udp"         # FIPS node: the only thing apps reach
+    volumes:
+      - signer-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  signer-data: {}

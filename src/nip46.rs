@@ -164,6 +164,28 @@ fn sign_event(keys: &Keys, raw: &str) -> Result<String, String> {
     serde_json::to_string(&ev).map_err(|e| e.to_string())
 }
 
+/// Plain names for the kinds a person is most often asked about.
+pub fn kind_name(kind: u64) -> &'static str {
+    match kind {
+        0 => "Profile change",
+        1 => "Note",
+        3 => "Follow list change",
+        5 => "Deletion",
+        6 | 16 => "Repost",
+        7 => "Reaction",
+        1059 => "Private message wrap",
+        9734 => "Zap request",
+        10000 => "Mute list change",
+        10002 => "Relay list change",
+        10050 => "DM relay list change",
+        22242 => "Relay login",
+        24133 => "Signer message",
+        27235 => "HTTP login",
+        30023 => "Article",
+        _ => "Event",
+    }
+}
+
 /// A short, safe preview of what a request asks for, for the approvals list.
 pub fn preview(req: &Request) -> String {
     let cut = |s: &str| -> String {
@@ -173,9 +195,13 @@ pub fn preview(req: &Request) -> String {
     match req.method.as_str() {
         "sign_event" => {
             let v: serde_json::Value = req.params.first().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-            let kind = v.get("kind").and_then(|k| k.as_u64()).map(|k| k.to_string()).unwrap_or("?".into());
-            let content = v.get("content").and_then(|c| c.as_str()).unwrap_or("");
-            format!("kind {kind}: {}", cut(content))
+            let kind = v.get("kind").and_then(|k| k.as_u64());
+            let content = cut(v.get("content").and_then(|c| c.as_str()).unwrap_or(""));
+            let what = match kind {
+                Some(k) => format!("{} (kind {k})", kind_name(k)),
+                None => "An event it could not read".to_string(),
+            };
+            if content.trim().is_empty() { what } else { format!("{what}: {content}") }
         }
         "nip04_encrypt" | "nip44_encrypt" => {
             format!("encrypt for {}", cut(req.params.first().map(String::as_str).unwrap_or("?")).chars().take(16).collect::<String>())
@@ -263,5 +289,17 @@ mod tests {
         let client = Keys::generate();
         let ev = client_request(&client, &account.public_key(), &req("ping", &[]), Scheme::Nip44);
         assert!(open(&other, &ev).is_err());
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    #[test]
+    fn names_the_kind() {
+        let r = |p: &str| Request { id: "x".into(), method: "sign_event".into(), params: vec![p.into()] };
+        assert_eq!(preview(&r(r#"{"kind":5,"content":""}"#)), "Deletion (kind 5)");
+        assert_eq!(preview(&r(r#"{"kind":1,"content":"hi"}"#)), "Note (kind 1): hi");
+        assert_eq!(preview(&r("junk")), "An event it could not read");
     }
 }
