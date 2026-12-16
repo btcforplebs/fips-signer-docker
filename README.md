@@ -42,7 +42,7 @@ Set `SIGNER_ADVERTISE` in `compose.yml` to the address apps dial: this host's LA
 
 Keep the GUI off the network: it is a local admin page. It checks `Host` and `Origin` on every request, needs the setup token once, puts a CSRF token on every form, and runs at most one password check at a time (5 wrong tries a minute, counted before the check). That throttle is shared, so a local process that floods wrong passwords can delay your login after a restart.
 
-**Not done: binding an app to its mesh node.** The door sees only the engine's loopback splice, not which FIPS node a connection came from, so an app's key is not tied to its node. An app's key must stay secret, as with any NIP-46 signer. Doing this needs the engine to hand the peer npub to the door.
+**Not done: binding an app to its mesh node.** The door sees only the engine's loopback splice, not which FIPS node a connection came from. Until that exists, **any node holding a stolen app key can drive that app's session**, as with any NIP-46 signer on a relay. The real fix is in the engine: `nvfips`'s export should hand the door the peer's node npub (a first line on the loopback splice, or a per-connection header). The door can then bind each app key to the node that first paired it and refuse it from any other.
 
 **Address order.** Nostr Vault dials the link's first `fips_addr` and doesn't move on while that attempt is still pending. Put the address most apps can reach first.
 

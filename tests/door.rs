@@ -265,47 +265,104 @@ async fn answer_held_for_a_reconnecting_client() {
 }
 
 #[tokio::test]
-async fn idle_sockets_cannot_fill_the_door() {
+async fn idle_sockets_cannot_keep_a_paired_app_out() {
     let r = rig_with(Duration::from_secs(2)).await;
-    // A paired app first: its connection is trusted and stays.
     let app = Keys::generate();
     let mut ws = r.ws().await;
     sub(&mut ws, &app).await;
     call(&mut ws, &app, &r.a1, request(&app, &r.a1, "connect", &[&r.a1, &r.secret(&r.a1)], "c1")).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Raw sockets that never even finish a handshake take the untrusted share.
+    // An attacker holds the whole unproven share with raw sockets...
     let mut idle = Vec::new();
     for _ in 0..fips_signer::door::MAX_UNTRUSTED {
         idle.push(tokio::net::TcpStream::connect(("127.0.0.1", r.port)).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // The next newcomer is refused at accept: the socket closes at once.
-    let late = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", r.port)).await;
-    assert!(late.is_err(), "door took a socket past the untrusted cap");
-
-    // The paired app is still served meanwhile.
-    let (_, ans) = call(&mut ws, &app, &r.a1, request(&app, &r.a1, "ping", &[], "p1")).await;
+    // ...and the app's link blips (Tron D1): it must get back in.
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut back = r.ws().await;
+    sub(&mut back, &app).await;
+    let (ok, ans) = call(&mut back, &app, &r.a1, request(&app, &r.a1, "ping", &[], "p1")).await;
+    assert_eq!(ok[2], true, "{ok}");
     assert_eq!(ans.unwrap()["result"], "pong");
 
-    // A handshaken stranger that never pairs is dropped after its life.
-    drop(idle);
+    // A newer flood evicts unproven sockets, never the proven app.
+    let mut more = Vec::new();
+    for _ in 0..fips_signer::door::MAX_UNTRUSTED * 2 {
+        more.push(tokio::net::TcpStream::connect(("127.0.0.1", r.port)).await.unwrap());
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let mut stranger = r.ws().await;
-    let spy = Keys::generate();
-    sub(&mut stranger, &spy).await;
-    let gone = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match stranger.next().await {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return true,
-                _ => {}
+    let (_, ans) = call(&mut back, &app, &r.a1, request(&app, &r.a1, "ping", &[], "p2")).await;
+    assert_eq!(ans.unwrap()["result"], "pong");
+    drop((idle, more));
+}
+
+#[tokio::test]
+async fn unproven_connections_are_short_lived() {
+    let mut sh = Shared::new(std::env::temp_dir(), None);
+    sh.door.first_message = Duration::from_millis(500);
+    sh.door.untrusted_life = Duration::from_secs(2);
+    let shared = Arc::new(sh);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(fips_signer::door::serve(l, shared.clone()));
+    let closed = |mut ws: Ws, within: u64| async move {
+        tokio::time::timeout(Duration::from_millis(within), async {
+            loop {
+                match ws.next().await {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return true,
+                    _ => {}
+                }
             }
+        })
+        .await
+            == Ok(true)
+    };
+    // Silent after the handshake: closed at the first-message limit.
+    let silent = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap().0;
+    assert!(closed(silent, 1500).await, "silent socket kept");
+    // Talking but never paired: closed at its life.
+    let mut talker = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap().0;
+    sub(&mut talker, &Keys::generate()).await;
+    assert!(closed(talker, 3500).await, "unpaired socket kept");
+}
+
+#[tokio::test]
+async fn unpaired_junk_cannot_starve_paired_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Vault::create(dir.path(), "password-long").unwrap();
+    let a1 = v.add_account("One", "", None).unwrap();
+    let mut sh = Shared::new(dir.path().to_path_buf(), Some(v));
+    sh.door.seen_unpaired_cap = 50;
+    let shared = Arc::new(sh);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(fips_signer::door::serve(l, shared.clone()));
+    let r = Rig { _dir: dir, shared, port, a1: a1.clone(), a2: String::new() };
+
+    let app = Keys::generate();
+    let mut ws = r.ws().await;
+    sub(&mut ws, &app).await;
+    call(&mut ws, &app, &a1, request(&app, &a1, "connect", &[&a1, &r.secret(&a1)], "c1")).await;
+
+    // Tron D2: a throwaway key floods self-signed 24133s at the account.
+    let junk = Keys::generate();
+    let mut j = r.ws().await;
+    let mut refused = 0;
+    for n in 0..60 {
+        send(&mut j, json!(["EVENT", request(&junk, &a1, "connect", &[&a1, "nope"], &format!("j{n}"))])).await;
+    }
+    while let Some(m) = next(&mut j, 800).await {
+        if m[0] == "OK" && m[2] == false && m[3].as_str().unwrap_or("").starts_with("rate-limited") {
+            refused += 1;
         }
-    })
-    .await;
-    assert_eq!(gone, Ok(true), "unpaired connection outlived its life");
-    // The trusted one outlived it.
-    let (_, ans) = call(&mut ws, &app, &r.a1, request(&app, &r.a1, "ping", &[], "p2")).await;
+    }
+    assert!(refused >= 10, "unpaired budget never filled ({refused})");
+
+    // The paired app is untouched.
+    let (ok, ans) = call(&mut ws, &app, &a1, request(&app, &a1, "ping", &[], "p1")).await;
+    assert_eq!(ok[2], true, "{ok}");
     assert_eq!(ans.unwrap()["result"], "pong");
 }
 

@@ -22,7 +22,7 @@ use futures_util::{SinkExt, StreamExt};
 use nostr::prelude::Event;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -40,6 +40,9 @@ pub const MAX_UNTRUSTED: usize = 16;
 pub const HANDSHAKE: Duration = Duration::from_secs(10);
 /// A connection with no request from a paired app is closed after this.
 pub const UNTRUSTED_LIFE: Duration = Duration::from_secs(30);
+/// An unproven connection must send its first message within this. A real
+/// app sends its REQ and request within milliseconds of the handshake.
+pub const FIRST_MESSAGE: Duration = Duration::from_secs(5);
 pub const MAX_SUBS: usize = 20;
 pub const MAX_MESSAGE: usize = 512 * 1024;
 pub const HOLD: Duration = Duration::from_secs(120);
@@ -51,8 +54,46 @@ pub const MAX_SKEW: u64 = 120;
 /// either side of now, so 240 s covers every replay of it, with margin.
 const SEEN_TTL: Duration = Duration::from_secs(300);
 /// Past this many ids in the window, new requests are refused rather than
-/// forgetting young ids (which would reopen replays).
-const MAX_SEEN: usize = 100_000;
+/// forgetting young ids (which would reopen replays). Two budgets (Tron,
+/// PR #1 D2): anyone can sign a 24133 to an account here, so requests from
+/// clients not paired with that account have their own small window, and
+/// filling it refuses only them. Paired apps never share it.
+pub const MAX_SEEN_PAIRED: usize = 100_000;
+pub const MAX_SEEN_UNPAIRED: usize = 10_000;
+
+/// Request ids seen in the last `SEEN_TTL`, up to a cap.
+struct Seen {
+    order: VecDeque<(Instant, String)>,
+    ids: HashSet<String>,
+    cap: usize,
+}
+
+impl Seen {
+    fn new(cap: usize) -> Seen {
+        Seen { order: VecDeque::new(), ids: HashSet::new(), cap }
+    }
+    fn prune(&mut self) {
+        while self.order.front().is_some_and(|(at, _)| at.elapsed() > SEEN_TTL) {
+            if let Some((_, old)) = self.order.pop_front() {
+                self.ids.remove(&old);
+            }
+        }
+    }
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+    fn full(&mut self) -> bool {
+        self.prune();
+        self.order.len() >= self.cap
+    }
+    fn insert(&mut self, id: &str) -> bool {
+        if !self.ids.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back((Instant::now(), id.to_string()));
+        true
+    }
+}
 
 struct Conn {
     tx: mpsc::UnboundedSender<Message>,
@@ -62,30 +103,54 @@ struct Conn {
     in_flight: usize,
     /// Sent a verified request from an app paired with that account.
     trusted: bool,
+    /// Its place in `Inner::untrusted` until trusted.
+    slot: u64,
 }
 
-#[derive(Default)]
 struct Inner {
     conns: HashMap<u64, Conn>,
     next: u64,
     held: VecDeque<(Instant, Value)>,
     /// Sockets accepted and not yet closed, handshaking ones included.
     open: usize,
-    seen: VecDeque<(Instant, String)>,
-    seen_set: HashSet<String>,
+    next_slot: u64,
+    /// Sockets not yet proven, oldest first, each with its close signal.
+    untrusted: VecDeque<(u64, Arc<Notify>)>,
+    seen_paired: Seen,
+    seen_unpaired: Seen,
     taken: u64,
     refused: u64,
 }
 
+impl Default for Inner {
+    fn default() -> Inner {
+        Inner {
+            conns: HashMap::new(),
+            next: 0,
+            held: VecDeque::new(),
+            open: 0,
+            next_slot: 0,
+            untrusted: VecDeque::new(),
+            seen_paired: Seen::new(MAX_SEEN_PAIRED),
+            seen_unpaired: Seen::new(MAX_SEEN_UNPAIRED),
+            taken: 0,
+            refused: 0,
+        }
+    }
+}
+
 pub struct Door {
     inner: Mutex<Inner>,
-    /// `UNTRUSTED_LIFE`; tests shorten it.
+    /// `UNTRUSTED_LIFE` and `FIRST_MESSAGE`; tests shorten them.
     pub untrusted_life: Duration,
+    pub first_message: Duration,
+    /// `MAX_SEEN_UNPAIRED`; tests lower it.
+    pub seen_unpaired_cap: usize,
 }
 
 impl Default for Door {
     fn default() -> Door {
-        Door { inner: Mutex::default(), untrusted_life: UNTRUSTED_LIFE }
+        Door { inner: Mutex::default(), untrusted_life: UNTRUSTED_LIFE, first_message: FIRST_MESSAGE, seen_unpaired_cap: MAX_SEEN_UNPAIRED }
     }
 }
 
@@ -127,38 +192,60 @@ impl Door {
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
-        if !admit(&shared.door) {
+        let Some((slot_id, kill)) = admit(&shared.door) else {
             tracing::warn!("door full, refusing a connection");
             continue;
-        }
-        let slot = Slot { shared: shared.clone(), id: None };
+        };
+        let slot = Slot { shared: shared.clone(), id: None, slot: slot_id, kill };
         tokio::spawn(connection(stream, slot));
     }
 }
 
-/// Counts a socket at accept, or refuses it: the cap holds before any
-/// handshake, and unproven sockets have their own smaller cap.
-fn admit(door: &Door) -> bool {
+/// Counts a socket at accept. Unproven sockets have their own smaller
+/// share; when it (or the whole door) is full, the oldest unproven socket
+/// is closed to make room rather than the newcomer refused, so a re-dialing
+/// attacker can't keep a reconnecting app out (Tron, PR #1 D1): the app
+/// proves itself within milliseconds, the attacker's sockets never do.
+/// Refused only when every place is held by proven apps.
+fn admit(door: &Door) -> Option<(u64, Arc<Notify>)> {
     let mut i = door.inner();
-    let trusted = i.conns.values().filter(|c| c.trusted).count();
-    let untrusted = i.open.saturating_sub(trusted);
-    if i.open >= MAX_CONNECTIONS || untrusted >= MAX_UNTRUSTED {
-        return false;
+    if i.untrusted.len() >= MAX_UNTRUSTED || i.open >= MAX_CONNECTIONS {
+        let (_, kill) = i.untrusted.pop_front()?;
+        kill.notify_one();
     }
     i.open += 1;
-    true
+    i.next_slot += 1;
+    let slot = i.next_slot;
+    let kill = Arc::new(Notify::new());
+    i.untrusted.push_back((slot, kill.clone()));
+    Some((slot, kill))
+}
+
+/// A connection proved a paired app: it leaves the evictable list.
+fn trust(i: &mut Inner, conn: u64) {
+    let Some(c) = i.conns.get_mut(&conn) else { return };
+    if c.trusted {
+        return;
+    }
+    c.trusted = true;
+    let slot = c.slot;
+    i.untrusted.retain(|(s, _)| *s != slot);
 }
 
 /// One accepted socket: frees its place however the connection ends.
 struct Slot {
     shared: Arc<Shared>,
     id: Option<u64>,
+    slot: u64,
+    kill: Arc<Notify>,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut i = self.shared.door.inner();
         i.open = i.open.saturating_sub(1);
+        let slot = self.slot;
+        i.untrusted.retain(|(s, _)| *s != slot);
         if let Some(id) = self.id {
             i.conns.remove(&id);
         }
@@ -168,8 +255,11 @@ impl Drop for Slot {
 async fn connection(stream: TcpStream, mut slot: Slot) {
     let shared = slot.shared.clone();
     let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
-    let Ok(Ok(ws)) = tokio::time::timeout(HANDSHAKE, tokio_tungstenite::accept_async_with_config(stream, Some(config))).await else {
-        return;
+    let kill = slot.kill.clone();
+    let handshake = tokio::time::timeout(HANDSHAKE, tokio_tungstenite::accept_async_with_config(stream, Some(config)));
+    let ws = tokio::select! {
+        r = handshake => match r { Ok(Ok(ws)) => ws, _ => return },
+        _ = kill.notified() => return,
     };
     let (mut sink, mut source) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
@@ -177,11 +267,13 @@ async fn connection(stream: TcpStream, mut slot: Slot) {
         let mut i = shared.door.inner();
         i.next += 1;
         let id = i.next;
-        i.conns.insert(id, Conn { tx, subs: HashMap::new(), clients: HashSet::new(), in_flight: 0, trusted: false });
+        i.conns.insert(id, Conn { tx, subs: HashMap::new(), clients: HashSet::new(), in_flight: 0, trusted: false, slot: slot.slot });
         id
     };
     slot.id = Some(id);
-    let deadline = tokio::time::Instant::now() + shared.door.untrusted_life;
+    let start = tokio::time::Instant::now();
+    let deadline = start + shared.door.untrusted_life;
+    let mut first = Some(start + shared.door.first_message);
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             if sink.send(m).await.is_err() {
@@ -195,12 +287,18 @@ async fn connection(stream: TcpStream, mut slot: Slot) {
         let next = if trusted {
             source.next().await
         } else {
-            match tokio::time::timeout_at(deadline, source.next()).await {
-                Ok(m) => m,
-                // No request from a paired app in time: its place goes back.
-                Err(_) => break,
+            let until = first.map_or(deadline, |f| f.min(deadline));
+            tokio::select! {
+                r = tokio::time::timeout_at(until, source.next()) => match r {
+                    Ok(m) => m,
+                    // Silent at first, or no paired app in time: its place goes back.
+                    Err(_) => break,
+                },
+                // Evicted to make room for a newer socket.
+                _ = kill.notified() => break,
             }
         };
+        first = None;
         match next {
             Some(Ok(Message::Text(t))) => handle(&shared, id, t.as_str()),
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -286,7 +384,7 @@ fn take(shared: &Arc<Shared>, conn: u64, raw: &Value) {
     }
     {
         let i = shared.door.inner();
-        if ev_id.is_empty() || i.seen_set.contains(&ev_id) {
+        if ev_id.is_empty() || i.seen_paired.contains(&ev_id) || i.seen_unpaired.contains(&ev_id) {
             drop(i);
             return refuse(shared, conn, &ev_id, "duplicate: already taken");
         }
@@ -314,24 +412,30 @@ fn take(shared: &Arc<Shared>, conn: u64, raw: &Value) {
         return refuse(shared, conn, &ev_id, "invalid: bad id or signature");
     }
     let client = ev.pubkey.to_hex();
+    let paired = shared.vault().as_ref().is_some_and(|v| v.app(&account, &client).is_some());
     {
         let mut i = shared.door.inner();
-        // Remembered only once verified, so junk can't push a real request out.
-        while i.seen.front().is_some_and(|(at, _)| at.elapsed() > SEEN_TTL) {
-            if let Some((_, old)) = i.seen.pop_front() {
-                i.seen_set.remove(&old);
-            }
-        }
-        if i.seen.len() >= MAX_SEEN {
+        // Remembered only once verified; unpaired clients (pairing attempts,
+        // or anyone with a throwaway key) have their own budget.
+        let (full, why) = if paired {
+            (i.seen_paired.full(), "rate-limited: too many requests")
+        } else {
+            i.seen_unpaired.cap = shared.door.seen_unpaired_cap;
+            (i.seen_unpaired.full(), "rate-limited: too many pairing attempts; try again in a few minutes")
+        };
+        if full {
             drop(i);
-            return refuse(shared, conn, &ev_id, "rate-limited: too many requests");
+            return refuse(shared, conn, &ev_id, why);
         }
-        if !i.seen_set.insert(ev_id.clone()) {
+        let fresh = if paired { i.seen_paired.insert(&ev_id) } else { i.seen_unpaired.insert(&ev_id) };
+        if !fresh {
             drop(i);
             return refuse(shared, conn, &ev_id, "duplicate: already taken");
         }
-        i.seen.push_back((Instant::now(), ev_id.clone()));
         i.taken += 1;
+        if paired {
+            trust(&mut i, conn);
+        }
         let Some(c) = i.conns.get_mut(&conn) else { return };
         c.clients.insert(client.clone());
         c.in_flight += 1;
@@ -340,13 +444,19 @@ fn take(shared: &Arc<Shared>, conn: u64, raw: &Value) {
     }
     tracing::info!(req = %short(&ev_id), account = %short(&account), client = %short(&client), "door took a request");
     let shared = shared.clone();
+    let was_paired = paired;
     tokio::task::spawn_blocking(move || {
         let answer = shared.handle(&ev, &account);
-        let paired = shared.vault().as_ref().is_some_and(|v| v.app(&account, &client).is_some());
-        if let Some(c) = shared.door.inner().conns.get_mut(&conn) {
+        let paired = !was_paired && shared.vault().as_ref().is_some_and(|v| v.app(&account, &client).is_some());
+        let mut i = shared.door.inner();
+        if let Some(c) = i.conns.get_mut(&conn) {
             c.in_flight = c.in_flight.saturating_sub(1);
-            c.trusted |= paired;
         }
+        // Paired just now (a connect with the right secret).
+        if paired {
+            trust(&mut i, conn);
+        }
+        drop(i);
         if let Some(a) = answer {
             shared.door.deliver(&a);
         }
