@@ -1,0 +1,40 @@
+[package]
+name = "fips-signer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A FIPS-only NIP-46 signer: Nostr Vault's mesh engine (nvfips) carries
+# already-encrypted NIP-46 events between a client's node and this one. No
+# relay is ever dialed.
+[dependencies]
+# Nostr Vault's engine, the one NV's sign-in (`signer_ingress`) talks to.
+# Pin a commit, never a branch. Its fips rev is 22897aa7.
+nvfips = { package = "fips-v2-android", git = "https://github.com/btcforplebs/nostr-vault", rev = "0d8f314f29f508ede1df9ea902a20e12c25379d9" }
+# Same version nvfips' fips already links, so one nostr is built.
+nostr = { version = "0.45.7", default-features = false, features = ["std", "os-rng", "nip04", "nip44"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-tungstenite = "0.26"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+hex = "0.4"
+base64 = "0.22"
+zeroize = "1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+tracing = "0.1"
+anyhow = "1"
+subtle = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
