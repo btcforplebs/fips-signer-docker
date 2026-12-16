@@ -13,7 +13,7 @@ document.addEventListener('click', (e) => {
 });
 
 (() => {
-  if (!document.querySelector('header nav form')) return;
+  if (!document.querySelector("header nav form") || document.getElementById("nsec")) return;
   let seen = null;
   const busy = () => {
     const a = document.activeElement;

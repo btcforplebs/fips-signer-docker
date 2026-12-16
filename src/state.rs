@@ -234,7 +234,10 @@ impl Shared {
 
     fn finish(&self, id: &str, yes: bool) -> bool {
         let Some(p) = self.take_pending(id) else { return false };
-        let Some(keys) = self.vault().as_ref().and_then(|v| v.keys(&p.account)) else { return false };
+        // An app removed since it asked gets nothing, not even a "no".
+        let Some(keys) = self.vault().as_ref().filter(|v| v.app(&p.account, &p.client).is_some()).and_then(|v| v.keys(&p.account)) else {
+            return false;
+        };
         let Ok(client) = PublicKey::from_hex(&p.client) else { return false };
         let resp = if yes { respond(&keys, &p.req) } else { Response::err(&p.req.id, "denied by the signer's owner") };
         let outcome = match (yes, resp.error.is_empty()) {
@@ -247,6 +250,13 @@ impl Shared {
             self.door.deliver(&ev);
         }
         true
+    }
+
+    /// Forgets waiting requests from an app (or every app of an account),
+    /// when it is removed.
+    pub fn drop_pending(&self, account: &str, client: Option<&str>) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| !(p.account == account && client.is_none_or(|c| p.client == c)));
+        self.bump();
     }
 
     /// Locking forgets the key and every waiting request.

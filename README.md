@@ -5,7 +5,7 @@ A NIP-46 signer that works only over FIPS. It runs as one Docker container with 
 - **No relays.** The signer runs its own FIPS node with Nostr discovery turned off. Apps reach it directly at the UDP address in its sign-in link. There is no relay client in this code, so there is nothing to fall back to.
 - **Many accounts, many apps.** Each account has its own sign-in link. Each app that pairs with an account gets a trust level:
   - *Sign anything*
-  - *Ask for sensitive*: profile, follows, deletions and relay lists need a yes
+  - *Posts only, ask the rest*: notes, reposts, reactions, comments, zap requests, gift-wrapped DMs and relay logins sign at once; every other kind (profile, follows, lists, deletions, HTTP/Blossom auth, request to vanish, articles…) needs a yes
   - *Ask every time*
 
   Requests that need a yes wait in the GUI until you approve or deny them.
@@ -29,7 +29,7 @@ A NIP-46 signer that works only over FIPS. It runs as one Docker container with 
 docker compose up -d --build
 ```
 
-Set `SIGNER_ADVERTISE` in `compose.yml` to the address apps dial: this host's LAN IP and the published UDP port. Then open <http://127.0.0.1:8046> on this machine, choose the admin password, and add an account (paste an nsec, or leave the field empty to make a new key). Open the account's link or QR in the app.
+Set `SIGNER_ADVERTISE` in `compose.yml` to the address apps dial: this host's LAN IP and the published UDP port. Then open <http://127.0.0.1:8046> on this machine. Setting the admin password needs the one-time **setup token** the signer prints to its log (`docker compose logs signer | grep "setup token"`). Add an account (paste an nsec, or leave the field empty to make a new key) and open its link or QR in the app. "Back up key" shows an account's nsec after you type the password again; removing an account needs the word `delete`.
 
 | Variable | Default | |
 |---|---|---|
@@ -37,9 +37,12 @@ Set `SIGNER_ADVERTISE` in `compose.yml` to the address apps dial: this host's LA
 | `SIGNER_UDP_PORT` | 4846 | The FIPS node's UDP port. |
 | `SIGNER_UDP_BIND` | every interface | The IP the UDP socket binds. |
 | `SIGNER_GUI` | `0.0.0.0:8046` in the image | Where the GUI listens. Publish it on 127.0.0.1 only. |
+| `SIGNER_GUI_HOSTS` | none | Extra `Host` values the GUI answers (`name:port`). Loopback names always work; any other name gets 421, which stops DNS rebinding. |
 | `SIGNER_DATA` | `/data` | `vault.json` (sealed keys, apps) and `node.key`. |
 
-Keep the GUI off the network. It has a password, CSRF tokens and a login throttle, but it is a local admin page. The first visitor sets the password.
+Keep the GUI off the network: it is a local admin page. It checks `Host` and `Origin` on every request, needs the setup token once, puts a CSRF token on every form, and runs at most one password check at a time (5 wrong tries a minute, counted before the check). That throttle is shared, so a local process that floods wrong passwords can delay your login after a restart.
+
+**Not done: binding an app to its mesh node.** The door sees only the engine's loopback splice, not which FIPS node a connection came from, so an app's key is not tied to its node. An app's key must stay secret, as with any NIP-46 signer. Doing this needs the engine to hand the peer npub to the door.
 
 **Address order.** Nostr Vault dials the link's first `fips_addr` and doesn't move on while that attempt is still pending. Put the address most apps can reach first.
 

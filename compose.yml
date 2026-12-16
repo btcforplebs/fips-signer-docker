@@ -16,6 +16,8 @@ services:
     volumes:
       - signer-data:/data
     read_only: true
+    mem_limit: 512m          # Argon2 is 64 MiB per check, one at a time
+    pids_limit: 128
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 volumes:

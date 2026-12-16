@@ -32,13 +32,32 @@ pub struct Web {
     shared: Arc<Shared>,
     sessions: Mutex<HashMap<String, Session>>,
     fails: Mutex<Vec<Instant>>,
+    /// Printed to the container log at start while no vault exists; `/setup`
+    /// needs it, so a page the owner happens to open cannot set the password.
+    setup_token: Mutex<Option<String>>,
+    /// One password check at a time: each one is 64 MiB of Argon2.
+    argon: tokio::sync::Semaphore,
+    /// `Host` values the GUI answers besides loopback names (SIGNER_GUI_HOSTS).
+    hosts: Vec<String>,
 }
 
 type Ctx = State<Arc<Web>>;
 type Fields = Form<HashMap<String, String>>;
 
-pub fn router(shared: Arc<Shared>) -> Router {
-    let web = Arc::new(Web { shared, sessions: Mutex::new(HashMap::new()), fails: Mutex::new(Vec::new()) });
+pub fn router(shared: Arc<Shared>, hosts: Vec<String>) -> Router {
+    let setup_token = shared.vault().is_none().then(|| {
+        let t = hex::encode(vault::random_bytes::<8>());
+        tracing::warn!("setup token (needed once, to set the admin password): {t}");
+        t
+    });
+    let web = Arc::new(Web {
+        shared,
+        sessions: Mutex::new(HashMap::new()),
+        fails: Mutex::new(Vec::new()),
+        setup_token: Mutex::new(setup_token),
+        argon: tokio::sync::Semaphore::new(1),
+        hosts: hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect(),
+    });
     Router::new()
         .route("/", get(index))
         .route("/app.css", get(|| async { asset("text/css", include_str!("../web/app.css")) }))
@@ -49,6 +68,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/lock", post(lock))
         .route("/accounts/add", post(account_add))
         .route("/accounts/remove", post(account_remove))
+        .route("/accounts/export", post(account_export))
         .route("/accounts/rename", post(account_rename))
         .route("/accounts/rotate", post(account_rotate))
         .route("/apps/update", post(app_update))
@@ -57,7 +77,47 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/pending/deny", post(pending_deny))
         .route("/api/version", get(api_version))
         .route("/api/state", get(api_state))
+        .layer(axum::middleware::from_fn_with_state(web.clone(), guard))
         .with_state(web)
+}
+
+/// Loopback names answer on any port; anything else must be listed. This
+/// stops DNS rebinding (a page whose name now points at 127.0.0.1).
+fn host_allowed(host: &str, extra: &[String]) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if extra.contains(&host) {
+        return true;
+    }
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host.as_str(), |(n, p)| if p.parse::<u16>().is_ok() { n } else { host.as_str() }),
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// A browser POST from another site carries its Origin, or at least
+/// Sec-Fetch-Site; both must say this page. No header: not a browser.
+fn same_origin(headers: &HeaderMap, host: &str) -> bool {
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
+    if let Some(origin) = h("origin") {
+        let host = host.to_ascii_lowercase();
+        return origin == format!("http://{host}") || origin == format!("https://{host}");
+    }
+    match h("sec-fetch-site").as_deref() {
+        None | Some("same-origin") | Some("none") => true,
+        Some(_) => false,
+    }
+}
+
+async fn guard(State(w): Ctx, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if !host_allowed(&host, &w.hosts) {
+        return (StatusCode::MISDIRECTED_REQUEST, "unknown host; add it to SIGNER_GUI_HOSTS").into_response();
+    }
+    if req.method() == axum::http::Method::POST && !same_origin(req.headers(), &host) {
+        return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+    }
+    next.run(req).await
 }
 
 // MARK: - plumbing
@@ -139,14 +199,39 @@ impl Web {
         harden(r)
     }
 
-    fn too_many_fails(&self) -> bool {
+    /// Takes a try slot before any key derivation, so parallel tries can't
+    /// all pass the check; a right password gives its slot back.
+    fn take_try(&self) -> Option<Instant> {
         let mut f = self.fails.lock().unwrap_or_else(|e| e.into_inner());
         f.retain(|t| t.elapsed() < Duration::from_secs(60));
-        f.len() >= MAX_FAILS_PER_MIN
+        if f.len() >= MAX_FAILS_PER_MIN {
+            return None;
+        }
+        let t = Instant::now();
+        f.push(t);
+        Some(t)
     }
 
-    fn failed(&self) {
-        self.fails.lock().unwrap_or_else(|e| e.into_inner()).push(Instant::now());
+    fn give_back(&self, t: Instant) {
+        self.fails.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != t);
+    }
+
+    /// Checks the admin password: throttled, one at a time, and without
+    /// holding the vault. The key when it is right.
+    async fn check_password(&self, pw: String) -> Result<zeroize::Zeroizing<[u8; 32]>, &'static str> {
+        let Some(slot) = self.take_try() else { return Err("Too many tries. Wait a minute.") };
+        let Some(unlocker) = self.shared.vault().as_ref().map(Vault::unlocker) else { return Err("Set up the signer first.") };
+        let _permit = self.argon.acquire().await.map_err(|_| "Busy.")?;
+        match tokio::task::spawn_blocking(move || unlocker.open(&pw)).await.ok().flatten() {
+            Some(key) => {
+                self.give_back(slot);
+                Ok(key)
+            }
+            None => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Err("Wrong password.")
+            }
+        }
     }
 }
 
@@ -160,12 +245,22 @@ async fn setup(State(w): Ctx, Form(f): Fields) -> Response {
     if Some(&pw) != f.get("password2") {
         return back("The two passwords differ.");
     }
+    {
+        use subtle::ConstantTimeEq;
+        let token = w.setup_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sent = f.get("token").map(String::as_str).unwrap_or("").trim();
+        let ok = token.is_some_and(|t| bool::from(t.as_bytes().ct_eq(sent.as_bytes())));
+        if !ok {
+            return back("Wrong setup token. It is in the container log (docker logs).");
+        }
+    }
     let dir = w.shared.data_dir.clone();
     {
         if w.shared.vault().is_some() {
             return back("This signer is already set up.");
         }
     }
+    let Ok(_permit) = w.argon.acquire().await else { return back("Busy.") };
     let made = tokio::task::spawn_blocking(move || Vault::create(&dir, &pw)).await;
     match made {
         Ok(Ok(v)) => {
@@ -175,6 +270,7 @@ async fn setup(State(w): Ctx, Form(f): Fields) -> Response {
             }
             *slot = Some(v);
             drop(slot);
+            *w.setup_token.lock().unwrap_or_else(|e| e.into_inner()) = None;
             w.shared.bump();
             w.new_session()
         }
@@ -183,16 +279,14 @@ async fn setup(State(w): Ctx, Form(f): Fields) -> Response {
 }
 
 async fn login(State(w): Ctx, Form(f): Fields) -> Response {
-    if w.too_many_fails() {
-        return back("Too many tries. Wait a minute.");
-    }
     let pw = f.get("password").cloned().unwrap_or_default();
-    let shared = w.shared.clone();
-    let ok = tokio::task::spawn_blocking(move || shared.vault().as_mut().is_some_and(|v| v.unlock(&pw))).await.unwrap_or(false);
-    if !ok {
-        w.failed();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        return back("Wrong password.");
+    match w.check_password(pw).await {
+        Ok(key) => {
+            if let Some(v) = w.shared.vault().as_mut() {
+                v.accept(key);
+            }
+        }
+        Err(e) => return back(e),
     }
     w.shared.bump();
     w.new_session()
@@ -244,15 +338,46 @@ async fn account_remove(State(w): Ctx, headers: HeaderMap, Form(f): Fields) -> R
     if !w.authorized(&headers, &f) {
         return back("Log in first.");
     }
-    if field(&f, "confirm") != "yes" {
-        return back("Tick the box to remove the account.");
+    if field(&f, "confirm").trim() != "delete" {
+        return back("Type delete to remove the account.");
     }
     let r = w.shared.vault().as_mut().map(|v| v.remove_account(field(&f, "account")));
+    w.shared.drop_pending(field(&f, "account"), None);
     w.shared.bump();
     match r {
         Some(Ok(())) => back("Account removed. Its key is gone from this signer."),
         _ => back("No such account."),
     }
+}
+
+/// Shows an account's nsec once, after the admin password is typed again.
+async fn account_export(State(w): Ctx, headers: HeaderMap, Form(f): Fields) -> Response {
+    if !w.authorized(&headers, &f) {
+        return back("Log in first.");
+    }
+    if let Err(e) = w.check_password(field(&f, "password").to_string()).await {
+        return back(e);
+    }
+    let acct = field(&f, "account");
+    let (label, nsec) = {
+        let v = w.shared.vault();
+        let Some(v) = v.as_ref() else { return back("Set up the signer first.") };
+        let Some(a) = v.account(acct) else { return back("No such account.") };
+        let Some(nsec) = v.export_nsec(acct) else { return back("The signer is locked.") };
+        (a.label.clone(), zeroize::Zeroizing::new(nsec))
+    };
+    tracing::warn!(account = %vault::short(acct), "nsec shown in the GUI");
+    html(page(
+        "Back up key",
+        &format!(
+            r#"<section class="card narrow"><h2>Back up {label}</h2>
+<p class="muted">This is the account's private key. Anyone who has it is this account. Write it down or put it in a password manager, then leave this page.</p>
+<code class="mono wrap secret" id="nsec">{nsec}</code><div class="row"><button type="button" class="copy" data-copy="nsec">Copy</button><a class="button quiet" href="/">Done</a></div></section>"#,
+            label = esc(&label),
+            nsec = esc(&nsec),
+        ),
+        None,
+    ))
 }
 
 async fn account_rename(State(w): Ctx, headers: HeaderMap, Form(f): Fields) -> Response {
@@ -291,6 +416,7 @@ async fn app_revoke(State(w): Ctx, headers: HeaderMap, Form(f): Fields) -> Respo
         return back("Log in first.");
     }
     let r = w.shared.vault().as_mut().map(|v| v.revoke_app(field(&f, "account"), field(&f, "client")));
+    w.shared.drop_pending(field(&f, "account"), Some(field(&f, "client")));
     w.shared.bump();
     match r {
         Some(Ok(())) => back("App removed. It must pair again with a fresh link."),
@@ -376,7 +502,8 @@ async fn index(State(w): Ctx, headers: HeaderMap, Query(q): Query<HashMap<String
                 r#"{flash}<section class="card narrow"><h2>Set up this signer</h2>
 <p class="muted">Choose the admin password. It also seals every account key on disk, so it cannot be recovered: keep it somewhere safe.</p>
 <form method="post" action="/setup" class="stack">
-<label>Password<input type="password" name="password" minlength="{MIN_PASSWORD}" autocomplete="new-password" required autofocus></label>
+<label>Setup token<input name="token" autocomplete="off" required autofocus placeholder="From the container log: docker logs …"></label>
+<label>Password<input type="password" name="password" minlength="{MIN_PASSWORD}" autocomplete="new-password" required></label>
 <label>Same again<input type="password" name="password2" minlength="{MIN_PASSWORD}" autocomplete="new-password" required></label>
 <button>Set password</button></form></section>"#
             ),
@@ -513,7 +640,7 @@ fn dashboard(shared: &Shared, csrf: &str) -> String {
             apps_html.push_str(&format!(
                 r#"<div class="app"><form method="post" action="/apps/update" class="app-form">{hidden}<input type="hidden" name="account" value="{acct}"><input type="hidden" name="client" value="{client}">
 <input name="name" value="{name}" aria-label="App name" maxlength="60"><select name="trust" aria-label="Trust">
-<option value="full"{f}>Sign anything</option><option value="medium"{m}>Ask for sensitive</option><option value="ask"{k}>Ask every time</option></select>
+<option value="full"{f}>Sign anything</option><option value="medium"{m}>Posts only, ask the rest</option><option value="ask"{k}>Ask every time</option></select>
 <span class="muted small">{used}</span><button class="quiet">Save</button></form>
 <form method="post" action="/apps/revoke">{hidden}<input type="hidden" name="account" value="{acct}"><input type="hidden" name="client" value="{client}"><button class="danger quiet">Remove</button></form></div>"#,
                 acct = esc(&app.account),
@@ -529,9 +656,11 @@ fn dashboard(shared: &Shared, csrf: &str) -> String {
             r#"<article class="card account"><div class="account-head"><div><h3>{label}</h3><code class="mono muted small" id="n-{pk}">{npub}</code>
 <button type="button" class="copy link-btn" data-copy="n-{pk}">Copy npub</button></div></div>
 {link_html}<h4>Apps</h4>{apps_html}
-<details><summary>Rename or remove</summary><div class="stack">
+<details><summary>Rename, back up or remove</summary><div class="stack">
 <form method="post" action="/accounts/rename" class="row">{hidden}<input type="hidden" name="account" value="{pk}"><input name="label" value="{label}" maxlength="60" aria-label="Name"><button class="quiet">Rename</button></form>
-<form method="post" action="/accounts/remove" class="row">{hidden}<input type="hidden" name="account" value="{pk}"><label class="check"><input type="checkbox" name="confirm" value="yes"> Delete this key from the signer</label><button class="danger">Remove</button></form>
+<form method="post" action="/accounts/export" class="row">{hidden}<input type="hidden" name="account" value="{pk}"><input type="password" name="password" placeholder="Admin password" autocomplete="current-password" aria-label="Admin password" required><button class="quiet">Back up key</button></form>
+<form method="post" action="/accounts/remove" class="row">{hidden}<input type="hidden" name="account" value="{pk}"><input name="confirm" placeholder="Type delete" autocomplete="off" aria-label="Type delete to confirm" required><button class="danger">Remove</button></form>
+<p class="muted small">Removing deletes the key from this signer. Back it up first if this is its only copy.</p>
 </div></details></article>"#,
             label = esc(&a.label),
             pk = esc(&a.pubkey),
@@ -586,4 +715,81 @@ fn dashboard(shared: &Shared, csrf: &str) -> String {
     }
     out.push_str("</tbody></table></div></section>");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts() {
+        assert!(host_allowed("127.0.0.1:8046", &[]));
+        assert!(host_allowed("localhost:9999", &[]));
+        assert!(host_allowed("[::1]:8046", &[]));
+        assert!(host_allowed("127.0.0.1", &[]));
+        assert!(!host_allowed("evil.example:8046", &[]), "rebinding name");
+        assert!(!host_allowed("127.0.0.1.evil.example", &[]));
+        assert!(!host_allowed("", &[]));
+        assert!(host_allowed("signer.lan:8046", &["signer.lan:8046".into()]));
+    }
+
+    #[test]
+    fn origins() {
+        let mk = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        assert!(same_origin(&mk(&[("origin", "http://127.0.0.1:8046")]), "127.0.0.1:8046"));
+        assert!(!same_origin(&mk(&[("origin", "https://evil.example")]), "127.0.0.1:8046"));
+        assert!(!same_origin(&mk(&[("origin", "null")]), "127.0.0.1:8046"));
+        assert!(!same_origin(&mk(&[("sec-fetch-site", "cross-site")]), "127.0.0.1:8046"));
+        assert!(same_origin(&mk(&[]), "127.0.0.1:8046"), "curl on the host");
+    }
+
+    fn web_with_vault() -> (tempfile::TempDir, Arc<Web>) {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::create(dir.path(), "right password!").unwrap();
+        let shared = Arc::new(Shared::new(dir.path().to_path_buf(), Some(v)));
+        let web = Arc::new(Web {
+            shared,
+            sessions: Mutex::new(HashMap::new()),
+            fails: Mutex::new(Vec::new()),
+            setup_token: Mutex::new(None),
+            argon: tokio::sync::Semaphore::new(1),
+            hosts: Vec::new(),
+        });
+        (dir, web)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_wrong_logins_cannot_beat_the_throttle() {
+        let (_d, web) = web_with_vault();
+        let tries: Vec<_> = (0..12)
+            .map(|_| {
+                let w = web.clone();
+                tokio::spawn(async move { w.check_password("wrong".into()).await.err() })
+            })
+            .collect();
+        let mut wrong = 0;
+        let mut throttled = 0;
+        for t in tries {
+            match t.await.unwrap() {
+                Some("Wrong password.") => wrong += 1,
+                Some("Too many tries. Wait a minute.") => throttled += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((wrong, throttled), (MAX_FAILS_PER_MIN, 12 - MAX_FAILS_PER_MIN));
+    }
+
+    #[tokio::test]
+    async fn right_password_gives_its_slot_back() {
+        let (_d, web) = web_with_vault();
+        for _ in 0..(MAX_FAILS_PER_MIN + 2) {
+            assert!(web.check_password("right password!".into()).await.is_ok());
+        }
+    }
 }

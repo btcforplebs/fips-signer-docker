@@ -25,11 +25,17 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(Duration::from_secs(30)).await
+}
+
+async fn rig_with(untrusted_life: Duration) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let mut v = Vault::create(dir.path(), "password-long").unwrap();
     let a1 = v.add_account("One", "", None).unwrap();
     let a2 = v.add_account("Two", "", None).unwrap();
-    let shared = Arc::new(Shared::new(dir.path().to_path_buf(), Some(v)));
+    let mut shared = Shared::new(dir.path().to_path_buf(), Some(v));
+    shared.door.untrusted_life = untrusted_life;
+    let shared = Arc::new(shared);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     tokio::spawn(fips_signer::door::serve(l, shared.clone()));
@@ -256,4 +262,74 @@ async fn answer_held_for_a_reconnecting_client() {
     }
     ids.sort();
     assert_eq!(ids, vec!["h1", "p1"]);
+}
+
+#[tokio::test]
+async fn idle_sockets_cannot_fill_the_door() {
+    let r = rig_with(Duration::from_secs(2)).await;
+    // A paired app first: its connection is trusted and stays.
+    let app = Keys::generate();
+    let mut ws = r.ws().await;
+    sub(&mut ws, &app).await;
+    call(&mut ws, &app, &r.a1, request(&app, &r.a1, "connect", &[&r.a1, &r.secret(&r.a1)], "c1")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Raw sockets that never even finish a handshake take the untrusted share.
+    let mut idle = Vec::new();
+    for _ in 0..fips_signer::door::MAX_UNTRUSTED {
+        idle.push(tokio::net::TcpStream::connect(("127.0.0.1", r.port)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The next newcomer is refused at accept: the socket closes at once.
+    let late = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", r.port)).await;
+    assert!(late.is_err(), "door took a socket past the untrusted cap");
+
+    // The paired app is still served meanwhile.
+    let (_, ans) = call(&mut ws, &app, &r.a1, request(&app, &r.a1, "ping", &[], "p1")).await;
+    assert_eq!(ans.unwrap()["result"], "pong");
+
+    // A handshaken stranger that never pairs is dropped after its life.
+    drop(idle);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut stranger = r.ws().await;
+    let spy = Keys::generate();
+    sub(&mut stranger, &spy).await;
+    let gone = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stranger.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return true,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(gone, Ok(true), "unpaired connection outlived its life");
+    // The trusted one outlived it.
+    let (_, ans) = call(&mut ws, &app, &r.a1, request(&app, &r.a1, "ping", &[], "p2")).await;
+    assert_eq!(ans.unwrap()["result"], "pong");
+}
+
+#[tokio::test]
+async fn revoked_app_cannot_be_approved() {
+    let r = rig().await;
+    let app = Keys::generate();
+    let mut ws = r.ws().await;
+    sub(&mut ws, &app).await;
+    call(&mut ws, &app, &r.a1, request(&app, &r.a1, "connect", &[&r.a1, &r.secret(&r.a1)], "c1")).await;
+    let client = app.public_key().to_hex();
+    r.shared.vault().as_mut().unwrap().update_app(&r.a1, &client, "x", Trust::Ask).unwrap();
+    let tmpl = json!({"kind": 1, "content": "x"}).to_string();
+    call(&mut ws, &app, &r.a1, request(&app, &r.a1, "sign_event", &[&tmpl], "s1")).await;
+    let id = r.shared.pending_list()[0].0.clone();
+    // Revoked without dropping its queue (as an older build did): still no signature.
+    r.shared.vault().as_mut().unwrap().revoke_app(&r.a1, &client).unwrap();
+    assert!(!r.shared.approve(&id));
+    assert!(next(&mut ws, 500).await.is_none());
+    // And revoking through the GUI path empties the queue.
+    call(&mut ws, &app, &r.a1, request(&app, &r.a1, "connect", &[&r.a1, &r.secret(&r.a1)], "c2")).await;
+    r.shared.vault().as_mut().unwrap().update_app(&r.a1, &client, "x", Trust::Ask).unwrap();
+    call(&mut ws, &app, &r.a1, request(&app, &r.a1, "sign_event", &[&tmpl], "s2")).await;
+    assert_eq!(r.shared.pending_list().len(), 1);
+    r.shared.drop_pending(&r.a1, Some(&client));
+    assert!(r.shared.pending_list().is_empty());
 }

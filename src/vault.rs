@@ -101,6 +101,23 @@ struct VaultFile {
     apps: Vec<App>,
 }
 
+/// A password check against the vault's sealed check value.
+pub struct Unlocker {
+    kdf: Kdf,
+    check: Sealed,
+}
+
+impl Unlocker {
+    /// The vault key when `password` is right.
+    pub fn open(&self, password: &str) -> Option<Zeroizing<[u8; 32]>> {
+        let key = derive(password, &self.kdf).ok()?;
+        match open(&key, &self.check, b"check") {
+            Ok(p) if p.as_slice() == CHECK_PLAIN => Some(key),
+            _ => None,
+        }
+    }
+}
+
 pub struct Vault {
     path: PathBuf,
     file: VaultFile,
@@ -161,15 +178,25 @@ impl Vault {
 
     /// True when `password` opens the vault. Unlocks it if it was locked.
     pub fn unlock(&mut self, password: &str) -> bool {
-        let Ok(key) = derive(password, &self.file.kdf) else { return false };
-        match open(&key, &self.file.check, b"check") {
-            Ok(p) if p.as_slice() == CHECK_PLAIN => {
-                if self.key.is_none() {
-                    self.key = Some(key);
-                }
+        match self.unlocker().open(password) {
+            Some(key) => {
+                self.accept(key);
                 true
             }
-            _ => false,
+            None => false,
+        }
+    }
+
+    /// What checking a password needs, so the slow key derivation runs
+    /// without holding the vault (the door reads it on every request).
+    pub fn unlocker(&self) -> Unlocker {
+        Unlocker { kdf: self.file.kdf.clone(), check: self.file.check.clone() }
+    }
+
+    /// Takes a key an `Unlocker` opened. A vault already unlocked keeps its key.
+    pub fn accept(&mut self, key: Zeroizing<[u8; 32]>) {
+        if self.key.is_none() {
+            self.key = Some(key);
         }
     }
 

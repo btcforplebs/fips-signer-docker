@@ -8,6 +8,8 @@
 //! - `SIGNER_ADVERTISE`: `host:port` list apps dial, put in pairing links.
 //!   A container cannot know its host's address; without this there is no link.
 //! - `SIGNER_GUI` (default `127.0.0.1:8046`): where the web GUI listens.
+//! - `SIGNER_GUI_HOSTS`: extra `Host` values the GUI answers (comma list,
+//!   `name:port`). Loopback names always work; others get 421.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,8 +46,13 @@ async fn main() -> Result<()> {
         move || node::start(&dir, &cfg, door_port, &accounts)
     })
     .await?;
+    let node_hex = node::node_pubkey(&dir);
     {
         let mut n = shared.node.lock().unwrap_or_else(|e| e.into_inner());
+        // Known even if the engine failed: Add Account refuses this key.
+        if let Ok(hex) = &node_hex {
+            n.hex = hex.clone();
+        }
         n.udp_port = udp_port;
         n.advertise = advertise;
         match started {
@@ -64,7 +71,9 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(gui).await.with_context(|| format!("GUI {gui}"))?;
     tracing::info!(%gui, "GUI listening");
-    let app = fips_signer::web::router(shared);
+    let hosts: Vec<String> =
+        std::env::var("SIGNER_GUI_HOSTS").unwrap_or_default().split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
+    let app = fips_signer::web::router(shared, hosts);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

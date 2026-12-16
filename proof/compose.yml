@@ -12,6 +12,8 @@ services:
       # dials the first address it can); 127.0.0.1 for host clients.
       SIGNER_ADVERTISE: "10.0.2.2:47946,127.0.0.1:47946"
     read_only: true
+    mem_limit: 512m
+    pids_limit: 128
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     volumes:

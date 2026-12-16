@@ -58,6 +58,13 @@ fn node_key(dir: &Path) -> Result<Zeroizing<String>> {
     Ok(nsec)
 }
 
+/// The node's pubkey (hex), read from its key file (made if missing), so
+/// Add Account can refuse it even when the engine failed to start.
+pub fn node_pubkey(dir: &Path) -> Result<String> {
+    let nsec = node_key(dir)?;
+    Ok(nostr::prelude::Keys::parse(&nsec).context("node key")?.public_key().to_hex())
+}
+
 /// Starts the node and shares `door_port` as its mesh port. `accounts` are
 /// the vault's account pubkeys: the node refuses to run on one of them.
 pub fn start(dir: &Path, cfg: &Config, door_port: u16, accounts: &[String]) -> Result<Started> {

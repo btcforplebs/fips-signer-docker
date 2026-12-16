@@ -70,3 +70,5 @@ td { padding: 7px 8px; border-bottom: 1px solid #1a1e25; vertical-align: top; }
   dl.facts { grid-template-columns: 1fr; }
   th:nth-child(2), td:nth-child(2) { display: none; }
 }
+a.button { display: inline-flex; align-items: center; text-decoration: none; border-radius: 10px; padding: 9px 14px; min-height: 40px; color: var(--text); border: 1px solid var(--line); }
+code.secret { display: block; padding: 14px; margin: 12px 0; background: #0e1115; border: 1px solid #5a4a1e; border-radius: 10px; font-size: 13px; }

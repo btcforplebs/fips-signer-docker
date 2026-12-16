@@ -89,8 +89,21 @@ pub enum Decision {
     Deny,
 }
 
-/// Kinds that change who you are or what you follow: Medium trust asks.
-pub const SENSITIVE_KINDS: &[u16] = &[0, 3, 5, 10000, 10002, 10050, 24133];
+/// The kinds Medium trust signs without asking: everyday posting and the
+/// logins and wrappers apps need for it. Everything else asks (Tron, PR #1
+/// M2): a denylist missed request-to-vanish (62), HTTP and Blossom auth
+/// (27235, 24242), lists, and addressable 3xxxx events that overwrite.
+pub const MEDIUM_AUTO_KINDS: &[u16] = &[
+    1,     // note
+    6,     // repost
+    7,     // reaction
+    13,    // sealed DM (inside a gift wrap)
+    16,    // generic repost
+    1059,  // gift wrap
+    1111,  // comment
+    9734,  // zap request
+    22242, // relay login (NIP-42)
+];
 
 /// The kind a `sign_event` request wants signed, if it parses.
 pub fn requested_kind(req: &Request) -> Option<u16> {
@@ -108,8 +121,8 @@ pub fn decide(trust: Trust, req: &Request) -> Decision {
             Trust::Full => Decision::Allow,
             Trust::Ask => Decision::Ask,
             Trust::Medium => match requested_kind(req) {
-                Some(k) if !SENSITIVE_KINDS.contains(&k) => Decision::Allow,
-                // Sensitive, or a kind we can't read: a person looks at it.
+                Some(k) if MEDIUM_AUTO_KINDS.contains(&k) => Decision::Allow,
+                // Anything else, or a kind we can't read: a person looks at it.
                 _ => Decision::Ask,
             },
         },
@@ -181,6 +194,11 @@ pub fn kind_name(kind: u64) -> &'static str {
         22242 => "Relay login",
         24133 => "Signer message",
         27235 => "HTTP login",
+        24242 => "Blossom upload/delete auth",
+        62 => "Request to vanish (relays delete the account)",
+        10001 => "Pinned list change",
+        10003 => "Bookmarks change",
+        10063 => "Media server list change",
         30023 => "Article",
         _ => "Event",
     }
@@ -275,6 +293,14 @@ mod tests {
         assert_eq!(decide(Trust::Medium, &note), Decision::Allow);
         assert_eq!(decide(Trust::Medium, &profile), Decision::Ask);
         assert_eq!(decide(Trust::Medium, &junk), Decision::Ask);
+        for k in [62, 27235, 24242, 30023, 30000, 10001, 10003, 10006, 10063, 5, 3, 0] {
+            let r = req("sign_event", &[&format!(r#"{{"kind":{k},"content":""}}"#)]);
+            assert_eq!(decide(Trust::Medium, &r), Decision::Ask, "kind {k} signed without asking");
+        }
+        for k in [1, 7, 1059, 22242] {
+            let r = req("sign_event", &[&format!(r#"{{"kind":{k},"content":""}}"#)]);
+            assert_eq!(decide(Trust::Medium, &r), Decision::Allow, "kind {k}");
+        }
         assert_eq!(decide(Trust::Ask, &note), Decision::Ask);
         assert_eq!(decide(Trust::Medium, &dec), Decision::Allow);
         assert_eq!(decide(Trust::Ask, &dec), Decision::Ask);
