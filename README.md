@@ -1,5 +1,7 @@
 # fips-signer-docker
 
+> **Beta: test with us.** This signer is new and still changing. Try it with throwaway keys, and tell us what breaks: [open an issue](https://github.com/btcforplebs/fips-signer-docker/issues).
+
 A NIP-46 signer that works only over FIPS. It runs as one Docker container with a web GUI, and it uses no relays.
 
 - **No relays.** The signer runs its own FIPS node with Nostr discovery turned off. Apps reach it directly at the UDP address in its sign-in link. There is no relay client in this code, so there is nothing to fall back to.
